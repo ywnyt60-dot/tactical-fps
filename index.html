@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Stage 0: Graphics Test</title>
+<meta name="claude:search" content="A lightweight phone graphics test. It reports WebGPU and WebGL 2 support, GPU limits and texture compression, and measures frame rate in a short run capped at 30 FPS with a Stop button.">
+<style>
+:root{--bg:#e9ecea;--panel:#fff;--ink:#17201d;--dim:#56635e;--line:#c5cdc9;--go:#1f6f54;--stop:#b3261e;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#141a18;--panel:#1d2522;--ink:#e6ece9;--dim:#9aaaa3;--line:#35423d;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#141a18;--panel:#1d2522;--ink:#e6ece9;--dim:#9aaaa3;--line:#35423d;color-scheme:dark}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,Roboto,sans-serif}
+main{max-width:640px;margin:0 auto;padding:16px 16px 110px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;margin:22px 0 6px}
+p{margin:0 0 10px;color:var(--dim)}
+canvas{display:block;width:100%;aspect-ratio:16/9;background:#000;border-radius:6px}
+#fps{font-size:44px;font-weight:700;font-variant-numeric:tabular-nums;margin-top:8px}
+table{width:100%;border-collapse:collapse;background:var(--panel)}
+td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+td:first-child{color:var(--dim);width:46%}
+#errors,#out{width:100%;background:var(--panel);color:var(--ink);border:1px solid var(--line);padding:8px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.4 ui-monospace,monospace;margin:0}
+#out{height:160px;margin-top:8px;display:none}
+.bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom,0px));background:var(--panel);border-top:1px solid var(--line)}
+button{min-height:52px;border:0;border-radius:6px;font:600 16px system-ui,sans-serif;flex:1;color:#fff;background:var(--go)}
+#stop{background:var(--stop);flex:1.4}#copy{background:#4a5752}
+button:disabled{opacity:.45}
+</style>
+</head>
+<body>
+<main>
+<h1>Stage 0: graphics test</h1>
+<p>Draws one triangle at up to 30 FPS for 30 seconds, then stops itself. Nothing runs until you tap Start.</p>
+<canvas id="cv" width="320" height="180"></canvas>
+<div id="fps">–</div>
+<p id="status" role="status">Checking your browser…</p>
+<table id="perf"></table>
+<h2>Errors</h2>
+<pre id="errors">None</pre>
+<h2>Support</h2><table id="support"></table>
+<h2>WebGL 2 limits</h2><table id="gl"></table>
+<h2>WebGPU limits</h2><table id="gpu"></table>
+<textarea id="out" readonly aria-label="Report text"></textarea>
+</main>
+<div class="bar">
+<button id="start" disabled>Start</button>
+<button id="stop">Stop</button>
+<button id="copy">Copy report</button>
+</div>
+<script>
+var errorCount=0;
+function logError(m){var e=document.getElementById('errors');if(errorCount===0)e.textContent='';if(++errorCount<=20)e.textContent+=errorCount+'. '+m+'\n'}
+addEventListener('error',function(e){logError(e.message+' (line '+e.lineno+')')});
+addEventListener('unhandledrejection',function(e){logError('Promise: '+(e.reason&&e.reason.message||e.reason))});
+</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const CAP=30, STEP=1000/CAP, RUN_MS=30000;
+const report={};
+function row(table,name,value){
+  const tr=$(table).insertRow();tr.insertCell().textContent=name;tr.insertCell().textContent=value;
+  (report[table]=report[table]||[]).push(name+': '+value);
+}
+const yes=v=>v?'Yes':'No';
+
+let gl,prog,angleLoc,running=false,raf=0,next=0,last=0,began=0,shown=0;
+let gaps=[],work=[];
+
+function initGL(){
+  gl=$('cv').getContext('webgl2',{antialias:false,alpha:false,depth:false,powerPreference:'low-power'});
+  row('support','WebGL 2',yes(gl));
+  if(!gl)return false;
+  const dbg=gl.getExtension('WEBGL_debug_renderer_info');
+  row('gl','GPU',gl.getParameter(dbg?dbg.UNMASKED_RENDERER_WEBGL:gl.RENDERER));
+  for(const k of ['MAX_TEXTURE_SIZE','MAX_CUBE_MAP_TEXTURE_SIZE','MAX_3D_TEXTURE_SIZE','MAX_ARRAY_TEXTURE_LAYERS','MAX_TEXTURE_IMAGE_UNITS','MAX_VERTEX_UNIFORM_VECTORS','MAX_FRAGMENT_UNIFORM_VECTORS','MAX_DRAW_BUFFERS','MAX_SAMPLES'])
+    row('gl',k,gl.getParameter(gl[k]));
+  row('gl','Float render targets',yes(gl.getExtension('EXT_color_buffer_float')));
+  const tc={ASTC:'WEBGL_compressed_texture_astc',ETC2:'WEBGL_compressed_texture_etc',ETC1:'WEBGL_compressed_texture_etc1','S3TC (BC1–3)':'WEBGL_compressed_texture_s3tc','BC7':'EXT_texture_compression_bptc','RGTC':'EXT_texture_compression_rgtc',PVRTC:'WEBGL_compressed_texture_pvrtc'};
+  for(const n in tc)row('gl',n+' textures',yes(gl.getExtension(tc[n])));
+  return true;
+}
+function buildProgram(){
+  const sh=(type,src)=>{const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error('Shader: '+gl.getShaderInfoLog(s));return s};
+  prog=gl.createProgram();
+  gl.attachShader(prog,sh(gl.VERTEX_SHADER,`#version 300 es
+  uniform float a;
+  void main(){float t=a+float(gl_VertexID)*2.0944;gl_Position=vec4(cos(t)*.4,sin(t)*.7,0,1);}`));
+  gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,`#version 300 es
+  precision mediump float;out vec4 c;void main(){c=vec4(.2,.7,.5,1);}`));
+  gl.linkProgram(prog);
+  if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw new Error('Link: '+gl.getProgramInfoLog(prog));
+  angleLoc=gl.getUniformLocation(prog,'a');
+}
+function draw(angle){
+  gl.viewport(0,0,320,180);gl.clearColor(.05,.08,.07,1);gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.useProgram(prog);gl.uniform1f(angleLoc,angle);gl.drawArrays(gl.TRIANGLES,0,3);
+}
+
+async function initGPU(){
+  if(!navigator.gpu){row('support','WebGPU','No (not exposed by this browser)');return}
+  let timer;
+  const limit=p=>Promise.race([p,new Promise((_,no)=>timer=setTimeout(()=>no(new Error('timed out')),5000))]).finally(()=>clearTimeout(timer));
+  try{
+    const ad=await limit(navigator.gpu.requestAdapter({powerPreference:'low-power'}));
+    if(!ad){row('support','WebGPU','No (no adapter)');return}
+    const dev=await limit(ad.requestDevice());
+    row('support','WebGPU','Yes (device created)');
+    const i=ad.info||{};
+    row('gpu','Adapter',[i.vendor,i.architecture,i.device,i.description].filter(Boolean).join(' ')||'Not disclosed');
+    for(const k of ['maxTextureDimension2D','maxTextureArrayLayers','maxBindGroups','maxSampledTexturesPerShaderStage','maxStorageBuffersPerShaderStage','maxBufferSize','maxStorageBufferBindingSize','maxColorAttachments','maxComputeInvocationsPerWorkgroup','maxComputeWorkgroupStorageSize'])
+      row('gpu',k,ad.limits[k]??'Not reported');
+    for(const f of ['texture-compression-astc','texture-compression-etc2','texture-compression-bc','shader-f16','timestamp-query'])
+      row('gpu',f,yes(ad.features.has(f)));
+    dev.destroy();
+  }catch(e){row('support','WebGPU','No (failed)');logError('WebGPU: '+e.message)}
+}
+
+const avg=a=>a.reduce((s,v)=>s+v,0)/a.length;
+function stats(){
+  if(!gaps.length)return;
+  const s=[...gaps].sort((a,b)=>a-b);
+  const out=[['Average FPS',(1000/avg(gaps)).toFixed(1)],
+    ['Frame interval, average',avg(gaps).toFixed(1)+' ms'],
+    ['Frame interval, 95th percentile',s[Math.floor((s.length-1)*.95)].toFixed(1)+' ms'],
+    ['Longest frame',s[s.length-1].toFixed(1)+' ms'],
+    ['Frames over 50 ms',s.filter(v=>v>50).length],
+    ['CPU time per frame',avg(work).toFixed(2)+' ms'],
+    ['Frames measured',gaps.length]];
+  $('perf').textContent='';report.perf=[];
+  out.forEach(r=>row('perf',r[0],r[1]));
+  $('fps').textContent=(1000/avg(gaps.slice(-30))).toFixed(0)+' FPS';
+}
+function stop(why){
+  if(!running)return;
+  running=false;cancelAnimationFrame(raf);
+  stats();
+  $('start').disabled=false;
+  $('status').textContent=why+' Rendering is off.';
+}
+function frame(now){
+  if(!running)return;
+  if(now-began>=RUN_MS){stop('Test finished.');return}
+  raf=requestAnimationFrame(frame);
+  if(now<next-1)return;           // hold the 30 FPS cap
+  next+=STEP;if(next<now)next=now+STEP;
+  const t=performance.now();
+  draw((now-began)/2000);
+  work.push(performance.now()-t);
+  if(last)gaps.push(now-last);
+  last=now;
+  if(now-shown>1000){shown=now;stats()}
+}
+function start(){
+  if(running||document.hidden||!prog||gl.isContextLost())return;
+  running=true;gaps=[];work=[];last=shown=0;
+  began=next=performance.now();
+  $('start').disabled=true;
+  $('status').textContent='Running for 30 seconds. Tap Stop at any time.';
+  raf=requestAnimationFrame(frame);
+}
+
+$('start').onclick=start;
+$('stop').onclick=()=>{running?stop('Stopped.'):$('status').textContent='Already stopped. Rendering is off.'};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop('Stopped because the page was hidden.')});
+addEventListener('pagehide',()=>stop('Stopped.'));
+$('cv').addEventListener('webglcontextlost',e=>{e.preventDefault();stop('Stopped: graphics context lost.');$('start').disabled=true;logError('WebGL context lost. Reload the page.')});
+
+$('copy').onclick=async()=>{
+  const text=['Stage 0 report',new Date().toISOString(),
+    ...Object.entries(report).flatMap(([k,v])=>['','['+k+']',...v]),
+    '','[errors]',$('errors').textContent,'','Status: '+$('status').textContent].join('\n');
+  try{await navigator.clipboard.writeText(text);$('copy').textContent='Copied'}
+  catch(e){const o=$('out');o.value=text;o.style.display='block';o.select();o.scrollIntoView();$('copy').textContent='Select below'}
+  setTimeout(()=>$('copy').textContent='Copy report',2000);
+};
+
+(async()=>{
+  row('support','Secure context (HTTPS)',yes(isSecureContext));
+  row('support','In-app web view',/; wv\)/.test(navigator.userAgent)?'Yes: open in Chrome instead':'Not detected');
+  row('support','Screen (CSS px × ratio)',screen.width+' × '+screen.height+' × '+devicePixelRatio);
+  row('support','Browser',navigator.userAgent);
+  try{
+    if(initGL()){buildProgram();draw(0);$('start').disabled=false;$('status').textContent='Ready. Rendering is off.'}
+    else $('status').textContent='WebGL 2 is unavailable, so the frame test cannot run.';
+  }catch(e){logError(e.message);$('status').textContent='WebGL setup failed. See Errors.'}
+  await initGPU();
+})();
+</script>
+</body>
+</html>
